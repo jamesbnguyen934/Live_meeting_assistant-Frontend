@@ -1,0 +1,35 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Transparent root so the gap between the toolbar pill and main window
+   shows the desktop underneath (works only in Electron, not in a browser). */
+html, body, #root {
+  background: transparent !important;
+  margin: 0;
+  padding: 0;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+/* Prevent the default Tailwind/base layer from painting any background
+   on the body element inside Electron's transparent window. */
+body {
+  background-color: transparent !important;
+}
+
+/* Scrollbar styling for dark theme */
+::-webkit-scrollbar {
+  width: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #4f4f52;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #6f6f72;
+}
