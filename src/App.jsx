@@ -42,8 +42,31 @@ function useBackend() {
 
   const wsRef       = useRef(null);
   const streamRef   = useRef('');     // mirrors streaming without triggering re-renders
+  const actionRef   = useRef('');
   const reconnTimer = useRef(null);
   const healthTimer = useRef(null);
+
+  const SPOKEN_ACTIONS = new Set(['assist', 'what_to_say', 'explain_more', 'chat']);
+
+  const extractSpeakableResponse = useCallback((text, action) => {
+    const raw = (text || '').trim();
+    if (!raw) return '';
+    if (!SPOKEN_ACTIONS.has(action)) return raw;
+
+    const normalized = raw.replace(/\r\n/g, '\n');
+    const sayMatches = [...normalized.matchAll(/(?:^|\n)Say:\s*([\s\S]*?)(?=\n[A-Z][^:\n]{0,40}:|\n(?:- |\* |\d+\.)|$)/g)];
+
+    if (sayMatches.length) {
+      const spoken = sayMatches[sayMatches.length - 1][1].trim();
+      return spoken || raw;
+    }
+
+    if (/^Say:\s*/i.test(normalized)) {
+      return normalized.replace(/^Say:\s*/i, '').trim();
+    }
+
+    return raw;
+  }, []);
 
   // Keep at most 100 messages so the chat list never grows unbounded during
   // a long session.  Oldest entries are silently dropped once the cap is hit.
@@ -129,13 +152,14 @@ function useBackend() {
 
         case 'response_started':
           streamRef.current = '';
+          actionRef.current = evt.action || '';
           setStreaming('');
           setIsStreaming(true);
           break;
 
         case 'token':
           streamRef.current += evt.text;
-          setStreaming(streamRef.current);
+          setStreaming(extractSpeakableResponse(streamRef.current, actionRef.current));
           break;
 
         case 'response_done': {
@@ -143,14 +167,15 @@ function useBackend() {
           // The functional updater runs during React reconciliation (after this
           // handler returns), by which time streamRef.current would already be ''
           // — causing an empty bubble blink.
-          const finalText = streamRef.current;
+          const finalText = extractSpeakableResponse(streamRef.current, actionRef.current);
           streamRef.current = '';
           if (finalText) {
             setMessages(prev => {
-              const next = [...prev, { id: Date.now(), role: 'assistant', text: finalText, action: evt.action }];
+              const next = [...prev, { id: Date.now(), role: 'assistant', text: finalText, action: actionRef.current }];
               return next.length > MAX_MESSAGES ? next.slice(-MAX_MESSAGES) : next;
             });
           }
+          actionRef.current = '';
           setStreaming('');
           setIsStreaming(false);
           break;
@@ -172,9 +197,14 @@ function useBackend() {
           break;
 
         case 'profile_switched':
-          if (evt.profile) {
-            setActiveProfile(evt.profile);
-            localStorage.setItem('lma-active-profile', evt.profile);
+          if (Object.prototype.hasOwnProperty.call(evt, 'profile')) {
+            const nextProfile = evt.profile || '';
+            setActiveProfile(nextProfile);
+            if (nextProfile) {
+              localStorage.setItem('lma-active-profile', nextProfile);
+            } else {
+              localStorage.removeItem('lma-active-profile');
+            }
             setTranscript({ finals: '', partial: '' });
             setMessages([]);
             setStreaming('');
@@ -205,6 +235,10 @@ function useBackend() {
     connect();
     loadProfiles().then((data) => {
       const storedProfile = localStorage.getItem('lma-active-profile');
+      if (!data?.profiles?.length) {
+        localStorage.removeItem('lma-active-profile');
+        return;
+      }
       if (!storedProfile || !data?.profiles?.some((p) => p.name === storedProfile)) return;
       if (data.active_profile !== storedProfile) {
         requestJson(`/profiles/${storedProfile}/switch`, { method: 'POST' }).catch(() => {});
@@ -297,15 +331,16 @@ function useBackend() {
     // Immediately update UI; response_done from server will also fire
     setIsStreaming(false);
     if (streamRef.current) {
-      const captured = streamRef.current;
+      const captured = extractSpeakableResponse(streamRef.current, actionRef.current);
       streamRef.current = '';
       setMessages(prev => {
-        const next = [...prev, { id: Date.now(), role: 'assistant', text: captured, action: 'stopped' }];
+        const next = [...prev, { id: Date.now(), role: 'assistant', text: captured, action: actionRef.current || 'stopped' }];
         return next.length > MAX_MESSAGES ? next.slice(-MAX_MESSAGES) : next;
       });
+      actionRef.current = '';
       setStreaming('');
     }
-  }, [postJson]);
+  }, [extractSpeakableResponse, postJson]);
 
   const createNewProfile = useCallback(async (name) => {
     const data = await postJson('/profiles', { name });
@@ -334,8 +369,14 @@ function useBackend() {
     const data = await deleteJson(`/profiles/${name}`);
     setProfiles(data.profiles || []);
     setActiveProfile(data.active_profile || '');
+    setTranscript({ finals: '', partial: '' });
+    setMessages([]);
+    setStreaming('');
+    setIsStreaming(false);
     if (data.active_profile) {
       localStorage.setItem('lma-active-profile', data.active_profile);
+    } else {
+      localStorage.removeItem('lma-active-profile');
     }
   }, [deleteJson]);
 
@@ -616,7 +657,12 @@ function SettingsPage() {
         setActiveProfile(profileData.active_profile || data.profile_name || '');
         setStatus('idle');
       })
-      .catch(() => setStatus('idle'));
+      .catch(() => {
+        setForm(EMPTY);
+        setProfiles([]);
+        setActiveProfile('');
+        setStatus('idle');
+      });
   }, []);
 
   useEffect(() => {
@@ -626,6 +672,12 @@ function SettingsPage() {
   const set = field => e => setForm(prev => ({ ...prev, [field]: e.target.value }));
 
   const save = async () => {
+    if (!activeProfile) {
+      setErrMsg('Create or select a profile before saving.');
+      setStatus('error');
+      setTimeout(() => setStatus('idle'), 4000);
+      return;
+    }
     setStatus('saving');
     setErrMsg('');
     try {
@@ -652,33 +704,60 @@ function SettingsPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name }),
       });
-      const createData = await createResp.json();
+      const createData = await createResp.json().catch(() => ({}));
+      if (!createResp.ok || createData?.error) {
+        throw new Error(createData?.error || `Unable to create profile (${createResp.status})`);
+      }
       if (createData?.profile?.name) {
-        await fetch(`${API_BASE}/profiles/${createData.profile.name}/switch`, { method: 'POST' });
+        const switchResp = await fetch(`${API_BASE}/profiles/${createData.profile.name}/switch`, { method: 'POST' });
+        const switchData = await switchResp.json().catch(() => ({}));
+        if (!switchResp.ok || switchData?.error) {
+          throw new Error(switchData?.error || `Unable to switch profile (${switchResp.status})`);
+        }
         localStorage.setItem('lma-active-profile', createData.profile.name);
       }
       loadProfile();
-    } catch {
-      // ignore
+      return createData;
+    } catch (err) {
+      throw new Error(err instanceof Error ? err.message : 'Unable to create profile.');
     }
   };
 
   const handleSwitchProfile = async (name) => {
     try {
-      await fetch(`${API_BASE}/profiles/${name}/switch`, { method: 'POST' });
-      localStorage.setItem('lma-active-profile', name);
+      const resp = await fetch(`${API_BASE}/profiles/${name}/switch`, { method: 'POST' });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data?.error) {
+        throw new Error(data?.error || `Unable to switch profile (${resp.status})`);
+      }
+      if (name) {
+        localStorage.setItem('lma-active-profile', name);
+      } else {
+        localStorage.removeItem('lma-active-profile');
+      }
       loadProfile();
-    } catch {
-      // ignore
+      return data;
+    } catch (err) {
+      throw new Error(err instanceof Error ? err.message : 'Unable to switch profile.');
     }
   };
 
   const handleDeleteProfile = async (name) => {
     try {
-      await fetch(`${API_BASE}/profiles/${name}`, { method: 'DELETE' });
+      const resp = await fetch(`${API_BASE}/profiles/${name}`, { method: 'DELETE' });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data?.error) {
+        throw new Error(data?.error || `Unable to delete profile (${resp.status})`);
+      }
+      if (data?.active_profile) {
+        localStorage.setItem('lma-active-profile', data.active_profile);
+      } else {
+        localStorage.removeItem('lma-active-profile');
+      }
       loadProfile();
-    } catch {
-      // ignore
+      return data;
+    } catch (err) {
+      throw new Error(err instanceof Error ? err.message : 'Unable to delete profile.');
     }
   };
 
@@ -770,7 +849,7 @@ function SettingsPage() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0e0e10] text-white flex flex-col font-sans">
+    <div className="h-screen overflow-hidden bg-[#0e0e10] text-white flex flex-col font-sans">
 
       {/* ── Top bar ── */}
       <div className="flex items-center justify-between px-6 py-4 border-b border-white/8">
@@ -795,7 +874,7 @@ function SettingsPage() {
           )}
           <button
             onClick={save}
-            disabled={status === 'saving' || status === 'loading'}
+            disabled={status === 'saving' || status === 'loading' || !activeProfile}
             className="flex items-center gap-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium px-4 py-2 rounded-lg transition"
           >
             {status === 'saving' ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
@@ -808,7 +887,7 @@ function SettingsPage() {
       <div className="flex flex-1 min-h-0">
 
         {/* Sidebar */}
-        <div className="w-64 shrink-0 border-r border-white/8 py-4 px-3 flex flex-col gap-4">
+        <div className="w-64 shrink-0 overflow-y-auto border-r border-white/8 py-4 px-3 flex flex-col gap-4">
           <div className="rounded-xl border border-white/8 bg-white/[0.03] p-3">
             <div className="text-[11px] uppercase tracking-wide text-gray-500 mb-2">Profiles</div>
             <ProfileSelector
@@ -846,10 +925,17 @@ function SettingsPage() {
             <div className="flex items-center gap-2 text-gray-500 text-sm">
               <Loader2 size={16} className="animate-spin" /> Loading…
             </div>
+          ) : !activeProfile ? (
+            <div className="max-w-2xl rounded-2xl border border-white/8 bg-white/[0.03] p-6">
+              <div className="text-2xl font-semibold text-white">No active profile</div>
+              <div className="text-sm text-gray-400 mt-2">
+                Create a profile from the sidebar to store background, prompt, and meeting context.
+              </div>
+            </div>
           ) : (
             <div className="max-w-4xl">
               <div className="mb-5">
-                <div className="text-2xl font-semibold text-white">{activeProfile || 'default'}</div>
+                <div className="text-2xl font-semibold text-white">{activeProfile}</div>
                 <div className="text-sm text-gray-500 mt-1">
                   Separate profile with its own basic info, prompt, and meeting context.
                 </div>
