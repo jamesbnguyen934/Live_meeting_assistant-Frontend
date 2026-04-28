@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import {
   Eye, Square, ChevronUp, GripVertical, X,
   Home, Maximize2, Sparkles, Wand2, MessageSquare,
@@ -7,17 +7,21 @@ import {
   Save, Check, AlertCircle, Settings2, FileText, Cpu, BookOpen, Info,
 } from 'lucide-react';
 import mermaid from 'mermaid';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import ProfileSelector from './components/ProfileSelector.jsx';
+import { apiFetch, buildApiUrl, buildWsUrlForBase, getCandidateApiBases } from './backendClient.js';
 
 mermaid.initialize({
   startOnLoad: false,
   theme: 'dark',
   securityLevel: 'loose',
   fontFamily: 'ui-monospace, monospace',
+  flowchart: {
+    htmlLabels: false,
+  },
 });
 
-const API_BASE = 'http://127.0.0.1:8765';
-const WS_URL   = 'ws://127.0.0.1:8765/ws';
 const ACTION_LABELS = {
   assist:       'Assist',
   what_to_say:  'What should I say?',
@@ -28,11 +32,31 @@ const ACTION_LABELS = {
   chat:         'Ask',
 };
 
+const SPOKEN_ACTIONS = new Set(['assist', 'what_to_say', 'explain_more', 'chat']);
+const PAUSE_CUE_REGEX = /(\s\/\/\s|\s\/\s|\[\/\/\]|\[\/\])/g;
+
+async function readJsonResponse(resp) {
+  let data = {};
+  try {
+    data = await resp.json();
+  } catch {
+    data = {};
+  }
+
+  if (!resp.ok || data?.error) {
+    const message = data?.error || `Request failed (${resp.status})`;
+    throw new Error(message);
+  }
+
+  return data;
+}
+
 // ── useBackend hook ──────────────────────────────────────────────────────────
 function useBackend() {
   const [connected, setConnected]     = useState(false);
+  const [connectionError, setConnectionError] = useState('');
   const [transcript, setTranscript]   = useState({ finals: '', partial: '' });
-  const [messages, setMessages]       = useState([]);       // [{id, role, text, action}]
+  const [messages, setMessages]       = useState([]);       // [{id, role, text, spokenText?, action}]
   const [streaming, setStreaming]     = useState('');        // tokens accumulating
   const [isStreaming, setIsStreaming] = useState(false);
   const [audioStatus, setAudioStatus] = useState({ sys: false, mic: false });
@@ -45,8 +69,59 @@ function useBackend() {
   const actionRef   = useRef('');
   const reconnTimer = useRef(null);
   const healthTimer = useRef(null);
+  const transcriptTimer = useRef(null);
+  const connectAttemptRef = useRef(0);
 
-  const SPOKEN_ACTIONS = new Set(['assist', 'what_to_say', 'explain_more', 'chat']);
+  const cleanSpokenText = useCallback((text) => {
+    const normalized = (text || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/\s*\[\/\/\]\s*/g, ' // ')
+      .replace(/\s*\[\/\]\s*/g, ' / ')
+      .replace(/(^|\s)\/\/(?=\s|$)/g, '$1// ')
+      .replace(/(^|\s)\/(?=\s|$)/g, '$1/ ')
+      .trim();
+    if (!normalized) return '';
+
+    const rawLines = normalized
+      .split('\n')
+      .map(line => line.trim())
+      .filter(Boolean);
+
+    const lines = rawLines
+      .map((line, index) => {
+        const nextLine = rawLines[index + 1] || '';
+        const isLikelyHeading = (
+          !/[.!?]$/.test(line) &&
+          line.split(/\s+/).length <= 6 &&
+          /^([-*•]\s+|\d+\.\s+)/.test(nextLine)
+        );
+        if (isLikelyHeading) return '';
+
+        let cleaned = line
+          .replace(/^#{1,6}\s+/, '')
+          .replace(/^[-*•]\s+/, '')
+          .replace(/^\d+\.\s+/, '')
+          .replace(/^\*\*([^*]+)\*\*:\s*/g, '')
+          .replace(/^\s*[A-Z][A-Za-z /&-]{1,30}:\s*/, '')
+          .replace(/\*\*([^*]+)\*\*/g, '$1')
+          .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '$1')
+          .replace(/~~([^~\n]+)~~/g, '$1')
+          .replace(/_([^_\n]+)_/g, '$1')
+          .replace(/`([^`]+)`/g, '$1')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        if (!cleaned) return '';
+        if (!/[.!?]$/.test(cleaned) && cleaned.length > 24) {
+          cleaned += '.';
+        }
+        return cleaned;
+      })
+      .filter(Boolean);
+
+    return lines.join(' ').replace(/\s+/g, ' ').trim();
+  }, []);
 
   const extractSpeakableResponse = useCallback((text, action) => {
     const raw = (text || '').trim();
@@ -57,8 +132,27 @@ function useBackend() {
     const sayMatches = [...normalized.matchAll(/(?:^|\n)Say:\s*([\s\S]*?)(?=\n[A-Z][^:\n]{0,40}:|\n(?:- |\* |\d+\.)|$)/g)];
 
     if (sayMatches.length) {
-      const spoken = sayMatches[sayMatches.length - 1][1].trim();
-      return spoken || raw;
+      const spoken = cleanSpokenText(sayMatches[sayMatches.length - 1][1]);
+      return spoken || cleanSpokenText(raw);
+    }
+
+    if (/^Say:\s*/i.test(normalized)) {
+      return cleanSpokenText(normalized.replace(/^Say:\s*/i, ''));
+    }
+
+    return cleanSpokenText(raw);
+  }, [cleanSpokenText]);
+
+  const extractDisplayResponse = useCallback((text, action) => {
+    const raw = (text || '').trim();
+    if (!raw) return '';
+    if (!SPOKEN_ACTIONS.has(action)) return raw;
+
+    const normalized = raw.replace(/\r\n/g, '\n');
+    const sayMatches = [...normalized.matchAll(/(?:^|\n)Say:\s*([\s\S]*?)(?=\n[A-Z][^:\n]{0,40}:|\n(?:- |\* |\d+\.)|$)/g)];
+
+    if (sayMatches.length) {
+      return sayMatches[sayMatches.length - 1][1].trim() || raw;
     }
 
     if (/^Say:\s*/i.test(normalized)) {
@@ -66,7 +160,7 @@ function useBackend() {
     }
 
     return raw;
-  }, []);
+  }, [SPOKEN_ACTIONS]);
 
   // Keep at most 100 messages so the chat list never grows unbounded during
   // a long session.  Oldest entries are silently dropped once the cap is hit.
@@ -81,7 +175,7 @@ function useBackend() {
   const requestJson = useCallback(async (path, { method = 'GET', payload } = {}) => {
     let resp;
     try {
-      resp = await fetch(`${API_BASE}${path}`, {
+      resp = await apiFetch(path, {
         method,
         headers: payload !== undefined ? { 'Content-Type': 'application/json' } : undefined,
         body: payload !== undefined ? JSON.stringify(payload) : undefined,
@@ -92,18 +186,7 @@ function useBackend() {
       throw new Error(message);
     }
 
-    let data = {};
-    try {
-      data = await resp.json();
-    } catch {
-      data = {};
-    }
-
-    if (!resp.ok || data?.error) {
-      const message = data?.error || `Request failed (${resp.status})`;
-      throw new Error(message);
-    }
-    return data;
+    return readJsonResponse(resp);
   }, []);
 
   const postJson = useCallback((path, payload) => {
@@ -126,110 +209,208 @@ function useBackend() {
   }, [requestJson]);
 
   const connect = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+    if (
+      wsRef.current?.readyState === WebSocket.OPEN ||
+      wsRef.current?.readyState === WebSocket.CONNECTING
+    ) {
+      return;
+    }
 
-    const ws = new WebSocket(WS_URL);
-    wsRef.current = ws;
+    const attemptId = ++connectAttemptRef.current;
+    const candidates = getCandidateApiBases();
 
-    ws.onopen = () => {
-      setConnected(true);
-      clearTimeout(reconnTimer.current);
-      try {
-        ws.send(JSON.stringify({ type: 'hello' }));
-      } catch {
-        // ignore initial heartbeat failure
+    const attemptCandidate = (index = 0) => {
+      if (connectAttemptRef.current !== attemptId) return;
+
+      if (index >= candidates.length) {
+        setConnected(false);
+        wsRef.current = null;
+        setConnectionError('Unable to open backend WebSocket. Check the backend URL, allowed origins, and shared access token.');
+        clearTimeout(reconnTimer.current);
+        reconnTimer.current = setTimeout(connect, 3000);
+        return;
       }
-    };
 
-    ws.onmessage = (e) => {
-      let evt;
-      try { evt = JSON.parse(e.data); } catch { return; }
-
-      switch (evt.type) {
-        case 'transcript':
-          setTranscript({ finals: evt.finals || '', partial: evt.partial || '' });
-          break;
-
-        case 'response_started':
-          streamRef.current = '';
-          actionRef.current = evt.action || '';
-          setStreaming('');
-          setIsStreaming(true);
-          break;
-
-        case 'token':
-          streamRef.current += evt.text;
-          setStreaming(extractSpeakableResponse(streamRef.current, actionRef.current));
-          break;
-
-        case 'response_done': {
-          // Capture the final text synchronously before clearing the ref.
-          // The functional updater runs during React reconciliation (after this
-          // handler returns), by which time streamRef.current would already be ''
-          // — causing an empty bubble blink.
-          const finalText = extractSpeakableResponse(streamRef.current, actionRef.current);
-          streamRef.current = '';
-          if (finalText) {
-            setMessages(prev => {
-              const next = [...prev, { id: Date.now(), role: 'assistant', text: finalText, action: actionRef.current }];
-              return next.length > MAX_MESSAGES ? next.slice(-MAX_MESSAGES) : next;
-            });
-          }
-          actionRef.current = '';
-          setStreaming('');
-          setIsStreaming(false);
-          break;
+      const candidateBase = candidates[index];
+      const ws = new WebSocket(buildWsUrlForBase(candidateBase));
+      let opened = false;
+      let settled = false;
+      const connectTimeout = setTimeout(() => {
+        if (opened || settled || connectAttemptRef.current !== attemptId) return;
+        settled = true;
+        try {
+          ws.close();
+        } catch {
+          // ignore close races
         }
+        attemptCandidate(index + 1);
+      }, 2500);
 
-        case 'error':
-          setMessages(prev => {
-            const next = [...prev, { id: Date.now(), role: 'error', text: evt.message }];
-            return next.length > MAX_MESSAGES ? next.slice(-MAX_MESSAGES) : next;
-          });
-          setIsStreaming(false);
-          break;
+      wsRef.current = ws;
 
-        case 'status':
-          setAudioStatus(prev => ({
-            sys: evt.sys_active !== undefined ? evt.sys_active : prev.sys,
-            mic: evt.mic_active !== undefined ? evt.mic_active : prev.mic,
-          }));
-          break;
+      ws.onopen = () => {
+        if (connectAttemptRef.current !== attemptId || wsRef.current !== ws) {
+          try {
+            ws.close();
+          } catch {
+            // ignore close races
+          }
+          return;
+        }
+        opened = true;
+        settled = true;
+        clearTimeout(connectTimeout);
+        setConnected(true);
+        setConnectionError('');
+        clearTimeout(reconnTimer.current);
+        loadProfiles().catch(() => {});
+        try {
+          ws.send(JSON.stringify({ type: 'hello' }));
+        } catch {
+          // ignore initial heartbeat failure
+        }
+      };
 
-        case 'profile_switched':
-          if (Object.prototype.hasOwnProperty.call(evt, 'profile')) {
-            const nextProfile = evt.profile || '';
-            setActiveProfile(nextProfile);
-            if (nextProfile) {
-              localStorage.setItem('lma-active-profile', nextProfile);
-            } else {
-              localStorage.removeItem('lma-active-profile');
+      ws.onmessage = (e) => {
+        if (connectAttemptRef.current !== attemptId || wsRef.current !== ws) return;
+        let evt;
+        try { evt = JSON.parse(e.data); } catch { return; }
+
+        switch (evt.type) {
+          case 'transcript':
+            setTranscript({ finals: evt.finals || '', partial: evt.partial || '' });
+            break;
+
+          case 'response_started':
+            streamRef.current = '';
+            actionRef.current = evt.action || '';
+            setStreaming('');
+            setIsStreaming(true);
+            break;
+
+          case 'token':
+            streamRef.current += evt.text;
+            setStreaming(extractDisplayResponse(streamRef.current, actionRef.current));
+            break;
+
+          case 'response_done': {
+            const finalText = extractDisplayResponse(streamRef.current, actionRef.current);
+            const spokenText = extractSpeakableResponse(streamRef.current, actionRef.current);
+            streamRef.current = '';
+            if (finalText) {
+              setMessages(prev => {
+                const next = [...prev, {
+                  id: Date.now(),
+                  role: 'assistant',
+                  text: finalText,
+                  spokenText,
+                  action: actionRef.current,
+                }];
+                return next.length > MAX_MESSAGES ? next.slice(-MAX_MESSAGES) : next;
+              });
             }
-            setTranscript({ finals: '', partial: '' });
-            setMessages([]);
+            actionRef.current = '';
             setStreaming('');
             setIsStreaming(false);
+            break;
           }
-          break;
 
-        case 'ping':
-          // Server heartbeat — silently ignore.
-          break;
+          case 'error':
+            setMessages(prev => {
+              const next = [...prev, { id: Date.now(), role: 'error', text: evt.message }];
+              return next.length > MAX_MESSAGES ? next.slice(-MAX_MESSAGES) : next;
+            });
+            setIsStreaming(false);
+            break;
 
-        default:
-          break;
-      }
+          case 'status':
+            setAudioStatus(prev => ({
+              sys: evt.sys_active !== undefined ? evt.sys_active : prev.sys,
+              mic: evt.mic_active !== undefined ? evt.mic_active : prev.mic,
+            }));
+            break;
+
+          case 'profile_switched':
+            if (Object.prototype.hasOwnProperty.call(evt, 'profile')) {
+              const nextProfile = evt.profile || '';
+              setActiveProfile(nextProfile);
+              loadProfiles().catch(() => {});
+              if (nextProfile) {
+                localStorage.setItem('lma-active-profile', nextProfile);
+              } else {
+                localStorage.removeItem('lma-active-profile');
+              }
+              setTranscript({ finals: '', partial: '' });
+              setMessages([]);
+              setStreaming('');
+              setIsStreaming(false);
+            }
+            break;
+
+          case 'ping':
+            break;
+
+          default:
+            break;
+        }
+      };
+
+      ws.onclose = (event) => {
+        clearTimeout(connectTimeout);
+        if (wsRef.current === ws) {
+          setConnected(false);
+          wsRef.current = null;
+        }
+        if (connectAttemptRef.current !== attemptId) return;
+        if (!opened && !settled) {
+          settled = true;
+          attemptCandidate(index + 1);
+          return;
+        }
+        if (!opened) {
+          const reason = event?.reason?.trim();
+          setConnectionError(
+            reason
+              ? `Backend WebSocket rejected by ${candidateBase}: ${reason}`
+              : `Backend WebSocket failed for ${candidateBase}. Check the backend URL, allowed origins, and shared access token.`
+          );
+          return;
+        }
+        setConnectionError(`Backend WebSocket disconnected. Retrying ${candidateBase}...`);
+        reconnTimer.current = setTimeout(connect, 3000);
+      };
+
+      ws.onerror = () => {
+        if (connectAttemptRef.current !== attemptId) return;
+        setConnectionError(`Backend WebSocket handshake failed for ${candidateBase}.`);
+        if (opened) {
+          ws.close();
+          return;
+        }
+        clearTimeout(connectTimeout);
+        settled = true;
+        try {
+          ws.close();
+        } catch {
+          // ignore close races
+        }
+        attemptCandidate(index + 1);
+      };
     };
 
-    ws.onclose = () => {
-      setConnected(false);
-      reconnTimer.current = setTimeout(connect, 3000);
-    };
+    attemptCandidate(0);
+  }, [loadProfiles, extractSpeakableResponse]);
 
-    ws.onerror = () => {
-      ws.close();
-    };
-  }, []);
+  const reconnectBackend = useCallback(() => {
+    connectAttemptRef.current += 1;
+    clearTimeout(reconnTimer.current);
+    wsRef.current?.close();
+    wsRef.current = null;
+    setConnected(false);
+    setConnectionError('Reconnecting to backend...');
+    connect();
+    loadProfiles().catch(() => {});
+  }, [connect, loadProfiles]);
 
   useEffect(() => {
     connect();
@@ -247,21 +428,45 @@ function useBackend() {
 
     healthTimer.current = setInterval(async () => {
       try {
-        const resp = await fetch(`${API_BASE}/health`);
-        if (!resp.ok) {
-          setConnected(false);
+        await readJsonResponse(await apiFetch('/health'));
+        if (
+          wsRef.current?.readyState !== WebSocket.OPEN &&
+          wsRef.current?.readyState !== WebSocket.CONNECTING
+        ) {
+          connect();
         }
       } catch {
         setConnected(false);
+        setConnectionError(`Backend health check failed for ${buildApiUrl('/health')}.`);
       }
     }, 5000);
 
+    // Fallback caption sync for environments where websocket transcript events
+    // are delayed or intermittently dropped (packaged app + LAN).
+    transcriptTimer.current = setInterval(async () => {
+      if (!connected) return;
+      try {
+        const data = await requestJson('/transcript');
+        if (!data) return;
+        setTranscript(prev => {
+          const finals = data.finals || '';
+          const partial = data.partial || '';
+          if (prev.finals === finals && prev.partial === partial) return prev;
+          return { finals, partial };
+        });
+      } catch {
+        // Ignore poll errors; websocket/health loop will handle reconnect state.
+      }
+    }, 1200);
+
     return () => {
+      connectAttemptRef.current += 1;
       clearTimeout(reconnTimer.current);
       clearInterval(healthTimer.current);
+      clearInterval(transcriptTimer.current);
       wsRef.current?.close();
     };
-  }, [connect, loadProfiles, requestJson]);
+  }, [connect, connected, loadProfiles, requestJson]);
 
   const triggerAction = useCallback(async (action, manualContext = '', previousResponse = '') => {
     const label = ACTION_LABELS[action] || action;
@@ -331,16 +536,23 @@ function useBackend() {
     // Immediately update UI; response_done from server will also fire
     setIsStreaming(false);
     if (streamRef.current) {
-      const captured = extractSpeakableResponse(streamRef.current, actionRef.current);
+      const captured = extractDisplayResponse(streamRef.current, actionRef.current);
+      const spokenCaptured = extractSpeakableResponse(streamRef.current, actionRef.current);
       streamRef.current = '';
       setMessages(prev => {
-        const next = [...prev, { id: Date.now(), role: 'assistant', text: captured, action: actionRef.current || 'stopped' }];
+        const next = [...prev, {
+          id: Date.now(),
+          role: 'assistant',
+          text: captured,
+          spokenText: spokenCaptured,
+          action: actionRef.current || 'stopped',
+        }];
         return next.length > MAX_MESSAGES ? next.slice(-MAX_MESSAGES) : next;
       });
       actionRef.current = '';
       setStreaming('');
     }
-  }, [extractSpeakableResponse, postJson]);
+  }, [extractDisplayResponse, extractSpeakableResponse, postJson]);
 
   const createNewProfile = useCallback(async (name) => {
     const data = await postJson('/profiles', { name });
@@ -381,10 +593,10 @@ function useBackend() {
   }, [deleteJson]);
 
   return {
-    connected, transcript, messages, streaming, isStreaming,
+    connected, connectionError, transcript, messages, streaming, isStreaming,
     audioStatus, isPaused, profiles, activeProfile,
     triggerAction, sendChat, resetTranscript, toggleAudio, stopStreaming,
-    createNewProfile, switchActiveProfile, removeProfile, loadProfiles,
+    createNewProfile, switchActiveProfile, removeProfile, loadProfiles, reconnectBackend,
   };
 }
 
@@ -395,12 +607,41 @@ function MermaidBlock({ code }) {
   const idRef = useRef(`mermaid-${Math.random().toString(36).slice(2)}`);
 
   useEffect(() => {
-    if (!ref.current) return;
-    mermaid.render(idRef.current, code.trim()).then(({ svg }) => {
-      if (ref.current) ref.current.innerHTML = svg;
-    }).catch(() => {
-      if (ref.current) ref.current.textContent = code;
-    });
+    let cancelled = false;
+
+    async function renderDiagram() {
+      const el = ref.current;
+      const source = (code || '').trim();
+      if (!el || !source) return;
+
+      try {
+        el.innerHTML = '';
+        await mermaid.parse(source, { suppressErrors: false });
+        const { svg } = await mermaid.render(idRef.current, source);
+        if (cancelled || !ref.current) return;
+
+        if (!svg || !svg.includes('<svg')) {
+          throw new Error('Mermaid returned empty SVG');
+        }
+
+        ref.current.innerHTML = svg;
+      } catch {
+        if (cancelled || !ref.current) return;
+        ref.current.innerHTML = '';
+        const fallback = document.createElement('pre');
+        fallback.className = 'bg-[#0d1117] border border-white/10 rounded-xl p-3 overflow-x-auto text-xs text-green-300 leading-relaxed whitespace-pre my-1.5';
+        const codeEl = document.createElement('code');
+        codeEl.textContent = source;
+        fallback.appendChild(codeEl);
+        ref.current.appendChild(fallback);
+      }
+    }
+
+    renderDiagram();
+
+    return () => {
+      cancelled = true;
+    };
   }, [code]);
 
   return (
@@ -412,13 +653,99 @@ function MermaidBlock({ code }) {
 }
 
 
-// ── Rich message renderer (code blocks + mermaid + plain text) ───────────────
+function MarkdownText({ content }) {
+  const decoratePauseCues = useCallback((node, keyPrefix = 'pause') => {
+    if (typeof node === 'string') {
+      const parts = node.split(PAUSE_CUE_REGEX);
+      if (parts.length === 1) return node;
+      return parts
+        .filter(Boolean)
+        .map((part, index) => {
+          const trimmed = part.trim();
+          if (trimmed === '/' || trimmed === '//' || trimmed === '[/]' || trimmed === '[//]') {
+            const isLong = trimmed === '//' || trimmed === '[//]';
+            return (
+              <span
+                key={`${keyPrefix}-${index}`}
+                className={`mx-1 inline-flex select-none items-center rounded-full border px-1.5 py-0.5 align-middle text-[10px] font-semibold tracking-wide ${
+                  isLong
+                    ? 'border-violet-400/40 bg-violet-400/12 text-violet-200'
+                    : 'border-cyan-400/35 bg-cyan-400/10 text-cyan-200'
+                }`}
+                title={isLong ? 'Stronger pause / end-of-thought beat' : 'Short natural pause'}
+              >
+                {isLong ? '//' : '/'}
+              </span>
+            );
+          }
+          return part;
+        });
+    }
+
+    if (Array.isArray(node)) {
+      return node.map((child, index) => decoratePauseCues(child, `${keyPrefix}-${index}`));
+    }
+
+    if (!React.isValidElement(node)) return node;
+    if (!Object.prototype.hasOwnProperty.call(node.props || {}, 'children')) return node;
+    if (node.type === 'code' || node.type === 'pre') return node;
+
+    return React.cloneElement(
+      node,
+      { ...node.props, key: node.key ?? keyPrefix },
+      decoratePauseCues(node.props.children, `${keyPrefix}-child`)
+    );
+  }, []);
+
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      components={{
+        p: ({ children }) => <p className="my-1 first:mt-0 last:mb-0">{decoratePauseCues(children, 'p')}</p>,
+        ul: ({ children }) => <ul className="my-1 ml-4 list-disc space-y-0.5">{decoratePauseCues(children, 'ul')}</ul>,
+        ol: ({ children }) => <ol className="my-1 ml-4 list-decimal space-y-0.5">{decoratePauseCues(children, 'ol')}</ol>,
+        li: ({ children }) => <li className="pl-0.5 marker:text-gray-500">{decoratePauseCues(children, 'li')}</li>,
+        strong: ({ children }) => <strong className="font-semibold text-amber-300">{children}</strong>,
+        em: ({ children }) => <em className="not-italic font-medium text-sky-300">{children}</em>,
+        del: ({ children }) => <span className="font-medium text-fuchsia-300">{children}</span>,
+        a: ({ href, children }) => (
+          <a
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            className="text-blue-300 underline underline-offset-2"
+          >
+            {decoratePauseCues(children, 'a')}
+          </a>
+        ),
+        blockquote: ({ children }) => (
+          <blockquote className="my-1 border-l-2 border-blue-400/50 pl-3 text-gray-300">
+            {decoratePauseCues(children, 'blockquote')}
+          </blockquote>
+        ),
+        code: ({ inline, children }) => {
+          if (!inline) return <code>{children}</code>;
+          return (
+            <code className="rounded bg-green-400/10 px-1.5 py-0.5 font-mono text-[12px] font-semibold text-emerald-300">
+              {children}
+            </code>
+          );
+        },
+      }}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+}
+
+
+// ── Rich message renderer (markdown + code blocks + mermaid) ─────────────────
 function RichMessage({ text }) {
   if (!text) return null;
 
   // Split on fenced code blocks: ```lang\n...\n```
   const parts = [];
-  const fence = /```(\w*)\n([\s\S]*?)```/g;
+  const fence = /```([\w+-]*)\n([\s\S]*?)```/g;
   let last = 0;
   let m;
 
@@ -440,7 +767,7 @@ function RichMessage({ text }) {
   }
 
   return (
-    <div className="space-y-1">
+    <div className="space-y-0.5">
       {parts.map((part, i) => {
         if (part.type === 'mermaid') {
           return <MermaidBlock key={i} code={part.content} />;
@@ -453,15 +780,16 @@ function RichMessage({ text }) {
                   {part.lang}
                 </span>
               )}
-              <pre className="bg-[#0d1117] border border-white/10 rounded-xl p-3 overflow-x-auto text-xs text-green-300 leading-relaxed whitespace-pre my-2">
+              <pre className="bg-[#0d1117] border border-white/10 rounded-xl p-3 overflow-x-auto text-xs text-green-300 leading-relaxed whitespace-pre my-1.5">
                 <code>{part.content}</code>
               </pre>
             </div>
           );
         }
-        // Plain text: render with whitespace preserved
         return (
-          <span key={i} className="whitespace-pre-wrap">{part.content}</span>
+          <div key={i} className="leading-relaxed break-words">
+            <MarkdownText content={part.content} />
+          </div>
         );
       })}
     </div>
@@ -469,21 +797,58 @@ function RichMessage({ text }) {
 }
 
 
+function mergeLiveTranscript(finals, partial) {
+  const lines = (finals || '').split('\n');
+
+  let lastNonEmpty = '';
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (lines[i].trim()) {
+      lastNonEmpty = lines[i].trim();
+      break;
+    }
+  }
+
+  const liveLines = [];
+  (partial || '').split(' | ').forEach((segment) => {
+    let cleaned = segment.replaceAll('●', '').trim();
+    if (!cleaned) return;
+
+    if (cleaned.includes(':')) {
+      const [speaker, ...rest] = cleaned.split(':');
+      const text = rest.join(':').replace('[draft]', '').trim();
+      cleaned = text ? `${speaker.trim()}: ${text}` : '';
+    } else {
+      cleaned = cleaned.replace('[draft]', '').trim();
+    }
+
+    if (!cleaned || cleaned === lastNonEmpty || liveLines.includes(cleaned)) return;
+    liveLines.push(cleaned);
+  });
+
+  return [...lines, ...liveLines];
+}
+
 // ── Transcript display ───────────────────────────────────────────────────────
-const TranscriptView = React.memo(function TranscriptView({ finals, partial }) {
+const TranscriptView = React.memo(function TranscriptView({ finals, partial, scrollContainerRef }) {
   const endRef = useRef(null);
   const scrollTimer = useRef(null);
+  const transcriptLines = mergeLiveTranscript(finals, partial);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     // Debounce scroll so rapid partial-update bursts don't cause jank.
     clearTimeout(scrollTimer.current);
     scrollTimer.current = setTimeout(() => {
-      endRef.current?.scrollIntoView({ behavior: 'smooth' });
+      const container = scrollContainerRef?.current;
+      if (container) {
+        container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+      } else {
+        endRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }
     }, 120);
     return () => clearTimeout(scrollTimer.current);
-  }, [finals, partial]);
+  }, [finals, partial, scrollContainerRef]);
 
-  if (!finals && !partial) {
+  if (!transcriptLines.some(line => line.trim())) {
     return (
       <div className="text-gray-500 text-sm flex items-start gap-2 py-2">
         <Mic size={16} className="mt-0.5 shrink-0" />
@@ -495,7 +860,7 @@ const TranscriptView = React.memo(function TranscriptView({ finals, partial }) {
 
   return (
     <div className="text-sm space-y-1">
-      {finals.split('\n').map((line, i) => {
+      {transcriptLines.map((line, i) => {
         if (!line.trim()) return <div key={i} className="h-2" />;
         const isClient = line.startsWith('Client:');
         const isMe     = line.startsWith('Me:');
@@ -505,9 +870,6 @@ const TranscriptView = React.memo(function TranscriptView({ finals, partial }) {
           </div>
         );
       })}
-      {partial && (
-        <div className="text-gray-500 italic">{partial}</div>
-      )}
       <div ref={endRef} />
     </div>
   );
@@ -531,12 +893,39 @@ function TypingDots() {
 
 
 // ── Chat message renderer ────────────────────────────────────────────────────
-function ChatView({ messages, streaming, isStreaming, onStop }) {
+function ChatView({ messages, streaming, isStreaming, onStop, scrollContainerRef }) {
   const endRef = useRef(null);
+  const copyResetTimerRef = useRef(null);
+  const [copiedMessageId, setCopiedMessageId] = useState(null);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, streaming]);
+    return () => {
+      if (copyResetTimerRef.current) {
+        clearTimeout(copyResetTimerRef.current);
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const container = scrollContainerRef?.current;
+    if (container) {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+    } else {
+      endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, streaming, isStreaming, scrollContainerRef]);
+
+  const copyMessage = useCallback((id, text) => {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopiedMessageId(id);
+      if (copyResetTimerRef.current) {
+        clearTimeout(copyResetTimerRef.current);
+      }
+      copyResetTimerRef.current = setTimeout(() => {
+        setCopiedMessageId(current => (current === id ? null : current));
+      }, 1500);
+    }).catch(() => {});
+  }, []);
 
   if (!messages.length && !isStreaming) {
     return (
@@ -550,12 +939,12 @@ function ChatView({ messages, streaming, isStreaming, onStop }) {
   }
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-2.5">
       {messages.map(msg => {
         if (msg.role === 'user') {
           return (
             <div key={msg.id} className="self-end max-w-[82%] flex flex-col items-end gap-1">
-              <div className="bg-[#1a56db] text-white px-4 py-2 rounded-2xl rounded-tr-sm text-sm shadow-md whitespace-pre-wrap">
+              <div className="bg-[#1a56db] text-white px-3.5 py-2 rounded-2xl rounded-tr-sm text-sm shadow-md whitespace-pre-wrap leading-relaxed">
                 {msg.text}
               </div>
               {msg.kind === 'action' && (
@@ -573,8 +962,28 @@ function ChatView({ messages, streaming, isStreaming, onStop }) {
         }
         return (
           <div key={msg.id} className="self-start max-w-[92%] flex flex-col items-start gap-1">
-            <div className="bg-white/10 border border-white/10 text-gray-100 px-4 py-3 rounded-2xl rounded-tl-sm text-sm leading-relaxed shadow-sm">
+            <div className="bg-white/10 border border-white/10 text-gray-100 px-3.5 py-2.5 rounded-2xl rounded-tl-sm text-sm leading-relaxed shadow-sm">
               <RichMessage text={msg.text} />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={() => copyMessage(msg.id, msg.text)}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-gray-500 hover:text-white hover:bg-white/8 transition"
+                title="Copy response"
+              >
+                <Copy size={10} />
+                {copiedMessageId === msg.id ? 'Copied' : 'Copy'}
+              </button>
+              {msg.spokenText && SPOKEN_ACTIONS.has(msg.action) && (
+                <button
+                  onClick={() => copyMessage(msg.id, msg.spokenText)}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-cyan-300/80 hover:text-cyan-100 hover:bg-cyan-400/10 transition"
+                  title="Copy cleaned speak-ready version"
+                >
+                  <Copy size={10} />
+                  {copiedMessageId === msg.id ? 'Copied' : 'Copy speech'}
+                </button>
+              )}
             </div>
           </div>
         );
@@ -582,7 +991,7 @@ function ChatView({ messages, streaming, isStreaming, onStop }) {
 
       {isStreaming && (
         <div className="self-start max-w-[92%] flex flex-col items-start gap-1.5">
-          <div className="bg-white/8 border border-white/10 text-gray-100 px-4 py-3 rounded-2xl rounded-tl-sm text-sm leading-relaxed shadow-sm min-w-[96px]">
+          <div className="bg-white/8 border border-white/10 text-gray-100 px-3.5 py-2.5 rounded-2xl rounded-tl-sm text-sm leading-relaxed shadow-sm min-w-[96px]">
             {streaming ? (
               <>
                 <RichMessage text={streaming} />
@@ -622,12 +1031,15 @@ const SETTINGS_SECTIONS = [
   { id: 'behavior', label: 'Advanced Rules',   icon: Cpu },
 ];
 
-function SettingsPage() {
+function SettingsPage({ onCloseSettings }) {
   const EMPTY = {
     basic_info: '',
     resume: '',
+    portfolio_url: '',
+    github_url: '',
     real_time_prompt: '',
     target_role_company: '',
+    interviewer_mode: 'auto',
     custom_instructions: '',
     tech_stack: '',
   };
@@ -637,33 +1049,84 @@ function SettingsPage() {
   const [errMsg, setErrMsg] = useState('');
   const [profiles, setProfiles] = useState([]);
   const [activeProfile, setActiveProfile] = useState('');
+  const [enrichment, setEnrichment] = useState({
+    enabled: false,
+    showProgress: false,
+    status: { state: 'idle', stage: '', message: '', error: '', steps: [], sources_considered: 0, snapshots_captured: 0 },
+  });
+  /** Wall-clock ms: keep polling enrichment status until this time after a profile save (async pipeline lags HTTP response). */
+  const [enrichmentWatchUntil, setEnrichmentWatchUntil] = useState(null);
+  const enrichmentWatchUntilRef = useRef(null);
+  const enrichmentPollRef = useRef(null);
+
+  const setEnrichmentWatch = (ts) => {
+    enrichmentWatchUntilRef.current = ts;
+    setEnrichmentWatchUntil(ts);
+  };
+
+  const requestSettingsJson = useCallback(async (path, init = {}) => {
+    const resp = await apiFetch(path, init);
+    return readJsonResponse(resp);
+  }, []);
+
+  const loadEnrichmentStatus = useCallback(async () => {
+    const data = await requestSettingsJson('/enrichment/status');
+    const st = data.status || { state: 'idle', stage: '', message: '', error: '', steps: [] };
+    setEnrichment({
+      enabled: Boolean(data.enabled),
+      showProgress: Boolean(data.show_progress),
+      status: st,
+    });
+    if (st.state === 'complete' || st.state === 'failed' || st.state === 'stale') {
+      setEnrichmentWatch(null);
+    }
+    return data;
+  }, [requestSettingsJson]);
 
   const loadProfile = useCallback(() => {
     setStatus('loading');
     Promise.all([
-      fetch(`${API_BASE}/profile`).then(r => r.json()),
-      fetch(`${API_BASE}/profiles`).then(r => r.json()),
+      requestSettingsJson('/profile'),
+      requestSettingsJson('/profiles'),
+      requestSettingsJson('/enrichment/status').catch(() => ({
+        enabled: false,
+        show_progress: false,
+        status: { state: 'idle', stage: '', message: '', error: '', steps: [] },
+      })),
     ])
-      .then(([data, profileData]) => {
+      .then(([data, profileData, enrichmentData]) => {
         setForm({
           basic_info:          data.basic_info          || '',
           resume:              data.resume              || '',
+          portfolio_url:       data.portfolio_url       || '',
+          github_url:          data.github_url          || '',
           real_time_prompt:    data.real_time_prompt    || '',
           target_role_company: data.target_role_company || data.company_info || '',
+          interviewer_mode:    data.interviewer_mode    || 'auto',
           custom_instructions: data.custom_instructions || '',
           tech_stack:          data.tech_stack          || '',
         });
         setProfiles(profileData.profiles || []);
         setActiveProfile(profileData.active_profile || data.profile_name || '');
+        setEnrichment({
+          enabled: Boolean(enrichmentData.enabled),
+          showProgress: Boolean(enrichmentData.show_progress),
+          status: enrichmentData.status || { state: 'idle', stage: '', message: '', error: '', steps: [] },
+        });
         setStatus('idle');
       })
       .catch(() => {
         setForm(EMPTY);
         setProfiles([]);
         setActiveProfile('');
+        setEnrichment({
+          enabled: false,
+          showProgress: false,
+          status: { state: 'idle', stage: '', message: '', error: '', steps: [] },
+        });
         setStatus('idle');
       });
-  }, []);
+  }, [requestSettingsJson]);
 
   useEffect(() => {
     loadProfile();
@@ -680,40 +1143,87 @@ function SettingsPage() {
     }
     setStatus('saving');
     setErrMsg('');
+    if (enrichment.enabled) {
+      setEnrichmentWatch(Date.now() + 600000);
+      setEnrichment((prev) => ({
+        ...prev,
+        status: {
+          ...prev.status,
+          state: 'running',
+          stage: 'starting',
+          message: 'Saving profile and starting enrichment…',
+          error: '',
+        },
+      }));
+    }
     try {
-      const resp = await fetch(`${API_BASE}/profile`, {
+      const data = await requestSettingsJson('/profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });
-      const data = await resp.json();
-      if (data.error) throw new Error(data.error);
+      if (data?.enrichment) {
+        const incoming = data.enrichment.status || { state: 'idle', stage: '', message: '', error: '', steps: [] };
+        setEnrichment({
+          enabled: Boolean(data.enrichment.enabled),
+          showProgress: Boolean(data.enrichment.show_progress),
+          status: incoming,
+        });
+        if (data.enrichment.enabled) {
+          setEnrichmentWatch(Date.now() + 600000);
+          setTimeout(() => {
+            loadEnrichmentStatus().catch(() => {});
+          }, 250);
+        }
+      }
       setStatus('saved');
       setTimeout(() => setStatus('idle'), 3000);
     } catch (err) {
+      setEnrichmentWatch(null);
       setErrMsg(err.message || 'Save failed.');
       setStatus('error');
       setTimeout(() => setStatus('idle'), 4000);
     }
   };
 
+  useEffect(() => {
+    const currentState = enrichment?.status?.state || 'idle';
+    const watchActive = typeof enrichmentWatchUntil === 'number' && Date.now() < enrichmentWatchUntil;
+    const shouldPoll =
+      enrichment.enabled && (currentState === 'running' || watchActive);
+    if (!shouldPoll) {
+      if (enrichmentPollRef.current) {
+        clearInterval(enrichmentPollRef.current);
+        enrichmentPollRef.current = null;
+      }
+      return;
+    }
+    loadEnrichmentStatus().catch(() => {});
+    enrichmentPollRef.current = setInterval(() => {
+      const until = enrichmentWatchUntilRef.current;
+      if (until != null && Date.now() >= until) {
+        enrichmentWatchUntilRef.current = null;
+        setEnrichmentWatchUntil(null);
+      }
+      loadEnrichmentStatus().catch(() => {});
+    }, 1200);
+    return () => {
+      if (enrichmentPollRef.current) {
+        clearInterval(enrichmentPollRef.current);
+        enrichmentPollRef.current = null;
+      }
+    };
+  }, [enrichment.enabled, enrichment?.status?.state, enrichmentWatchUntil, loadEnrichmentStatus]);
+
   const handleCreateProfile = async (name) => {
     try {
-      const createResp = await fetch(`${API_BASE}/profiles`, {
+      const createData = await requestSettingsJson('/profiles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name }),
       });
-      const createData = await createResp.json().catch(() => ({}));
-      if (!createResp.ok || createData?.error) {
-        throw new Error(createData?.error || `Unable to create profile (${createResp.status})`);
-      }
       if (createData?.profile?.name) {
-        const switchResp = await fetch(`${API_BASE}/profiles/${createData.profile.name}/switch`, { method: 'POST' });
-        const switchData = await switchResp.json().catch(() => ({}));
-        if (!switchResp.ok || switchData?.error) {
-          throw new Error(switchData?.error || `Unable to switch profile (${switchResp.status})`);
-        }
+        await requestSettingsJson(`/profiles/${createData.profile.name}/switch`, { method: 'POST' });
         localStorage.setItem('lma-active-profile', createData.profile.name);
       }
       loadProfile();
@@ -725,11 +1235,7 @@ function SettingsPage() {
 
   const handleSwitchProfile = async (name) => {
     try {
-      const resp = await fetch(`${API_BASE}/profiles/${name}/switch`, { method: 'POST' });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || data?.error) {
-        throw new Error(data?.error || `Unable to switch profile (${resp.status})`);
-      }
+      const data = await requestSettingsJson(`/profiles/${name}/switch`, { method: 'POST' });
       if (name) {
         localStorage.setItem('lma-active-profile', name);
       } else {
@@ -744,11 +1250,7 @@ function SettingsPage() {
 
   const handleDeleteProfile = async (name) => {
     try {
-      const resp = await fetch(`${API_BASE}/profiles/${name}`, { method: 'DELETE' });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || data?.error) {
-        throw new Error(data?.error || `Unable to delete profile (${resp.status})`);
-      }
+      const data = await requestSettingsJson(`/profiles/${name}`, { method: 'DELETE' });
       if (data?.active_profile) {
         localStorage.setItem('lma-active-profile', data.active_profile);
       } else {
@@ -786,6 +1288,34 @@ function SettingsPage() {
               className={fieldClass} />
           </div>
         </div>
+        <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+          <div className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+            <label className={labelClass}>Portfolio URL</label>
+            <p className={hintClass}>Optional. Used as a direct enrichment source when the profile is saved.</p>
+            <div className="mt-2">
+              <input
+                type="text"
+                value={form.portfolio_url}
+                onChange={set('portfolio_url')}
+                placeholder="https://your-portfolio.example"
+                className={fieldClass}
+              />
+            </div>
+          </div>
+          <div className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+            <label className={labelClass}>GitHub URL</label>
+            <p className={hintClass}>Optional. Used as another direct enrichment source for repos or profile context.</p>
+            <div className="mt-2">
+              <input
+                type="text"
+                value={form.github_url}
+                onChange={set('github_url')}
+                placeholder="https://github.com/your-name"
+                className={fieldClass}
+              />
+            </div>
+          </div>
+        </div>
       </div>
     );
 
@@ -820,6 +1350,27 @@ function SettingsPage() {
     if (section === 'behavior') return (
       <div className="flex flex-col gap-6">
         <div>
+          <label className={labelClass}>Interviewer Mode</label>
+          <p className={hintClass}>Choose <code>Auto</code> to switch per question, or lock the assistant to one interviewer style for this profile.</p>
+          <div className="mt-2">
+            <select
+              value={form.interviewer_mode}
+              onChange={set('interviewer_mode')}
+              className={fieldClass}
+            >
+              <option value="auto">Auto detect every question</option>
+              <option value="general">General interview</option>
+              <option value="company_fit">Company fit / motivation</option>
+              <option value="project_deep_dive">Project deep-dive</option>
+              <option value="ownership_clarification">Ownership clarification</option>
+              <option value="coding_explanation">Coding / technical explanation</option>
+              <option value="behavioral_example">Behavioral example</option>
+              <option value="recruiter_screen">Recruiter / screen</option>
+            </select>
+          </div>
+          <p className={hintClass}>Auto is recommended. The backend now re-classifies each newest question and changes the mode automatically unless you override it here.</p>
+        </div>
+        <div>
           <label className={labelClass}>Additional Custom Instructions</label>
           <p className={hintClass}>Optional lower-priority rules that refine the real-time prompt with formatting, tone, or constraints.</p>
           <div className="mt-2">
@@ -853,11 +1404,21 @@ function SettingsPage() {
 
       {/* ── Top bar ── */}
       <div className="flex items-center justify-between px-6 py-4 border-b border-white/8">
-        <div>
-          <h1 className="text-base font-semibold">Mode Editor</h1>
-          <p className="text-xs text-gray-500 mt-0.5">
-            Configure what the assistant knows about this profile and how it should respond in real time.
-          </p>
+        <div className="flex items-center gap-3">
+          {onCloseSettings && (
+            <button
+              onClick={onCloseSettings}
+              className="px-3 py-1.5 rounded-lg border border-white/10 text-xs text-gray-300 hover:text-white hover:bg-white/5 transition"
+            >
+              Back
+            </button>
+          )}
+          <div>
+            <h1 className="text-base font-semibold">Mode Editor</h1>
+            <p className="text-xs text-gray-500 mt-0.5">
+              Configure what the assistant knows about this profile.
+            </p>
+          </div>
         </div>
 
         {/* Save button */}
@@ -940,6 +1501,69 @@ function SettingsPage() {
                   Separate profile with its own basic info, prompt, and meeting context.
                 </div>
               </div>
+              {enrichment.enabled && (
+                <div className="mb-5 rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-sm font-medium text-white">Profile Enrichment</div>
+                      <div className="text-xs text-gray-500 mt-1">
+                        Resume extraction, source discovery, company research, screenshot analysis, and RAG rebuild.
+                      </div>
+                    </div>
+                    <div className="text-xs text-gray-400">
+                      {enrichment.showProgress
+                        ? 'Stage updates + step history'
+                        : 'Stage updates on · step history off (PROFILE_ENRICHMENT_SHOW_PROGRESS=false)'}
+                    </div>
+                  </div>
+                  <div className="mt-4 flex items-center gap-2 text-sm">
+                    {enrichment.status?.state === 'running' ? (
+                      <>
+                        <Loader2 size={14} className="animate-spin text-blue-400" />
+                        <span className="text-blue-300">
+                          {enrichment.status?.stage || 'running'}: {enrichment.status?.message || 'Working…'}
+                        </span>
+                      </>
+                    ) : enrichment.status?.state === 'complete' ? (
+                      <>
+                        <Check size={14} className="text-green-400" />
+                        <span className="text-green-300">
+                          {enrichment.status?.message || 'Profile enrichment is ready.'}
+                        </span>
+                      </>
+                    ) : enrichment.status?.state === 'failed' ? (
+                      <>
+                        <AlertCircle size={14} className="text-red-400" />
+                        <span className="text-red-300">
+                          {enrichment.status?.error || enrichment.status?.message || 'Profile enrichment failed.'}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-gray-400">
+                        {enrichment.status?.message || 'Save the profile to rebuild enrichment and indexing.'}
+                      </span>
+                    )}
+                  </div>
+                  {(enrichment.status?.sources_considered || enrichment.status?.snapshots_captured) ? (
+                    <div className="mt-3 text-xs text-gray-500">
+                      Sources: {enrichment.status?.sources_considered || 0} · Snapshots: {enrichment.status?.snapshots_captured || 0}
+                    </div>
+                  ) : null}
+                  {enrichment.showProgress && Array.isArray(enrichment.status?.steps) && enrichment.status.steps.length > 0 && (
+                    <div className="mt-4 flex flex-col gap-2">
+                      {enrichment.status.steps.slice(-5).reverse().map((step, index) => (
+                        <div key={`${step.stage}-${step.timestamp || index}`} className="flex items-start justify-between gap-3 rounded-lg border border-white/6 bg-black/20 px-3 py-2">
+                          <div>
+                            <div className="text-xs font-medium text-gray-200">{step.stage}</div>
+                            <div className="text-xs text-gray-500 mt-1">{step.message || step.status}</div>
+                          </div>
+                          <div className="text-[11px] uppercase tracking-wide text-gray-500">{step.status}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               {renderSection()}
             </div>
           )}
@@ -951,17 +1575,43 @@ function SettingsPage() {
 
 
 // ── Main App ─────────────────────────────────────────────────────────────────
-// When this page is loaded inside the settings BrowserWindow (hash = #settings),
-// render the full SettingsPage instead of the floating overlay.
-export default function App() {
-  if (typeof window !== 'undefined' && window.location.hash === '#settings') {
-    return <SettingsPage />;
-  }
-
-  return <OverlayApp />;
+function getCurrentView() {
+  if (typeof window === 'undefined') return 'overlay';
+  return window.location.hash === '#settings' ? 'settings' : 'overlay';
 }
 
-function OverlayApp() {
+export default function App() {
+  const [view, setView] = useState(getCurrentView);
+
+  useEffect(() => {
+    const syncView = () => setView(getCurrentView());
+    window.addEventListener('hashchange', syncView);
+    return () => window.removeEventListener('hashchange', syncView);
+  }, []);
+
+  const openSettings = useCallback(() => {
+    if (window.electronAPI?.openSettings) {
+      window.electronAPI.openSettings();
+      return;
+    }
+    window.location.hash = '#settings';
+  }, []);
+
+  const closeSettings = useCallback(() => {
+    if (window.location.hash === '#settings') {
+      window.location.hash = '';
+    }
+  }, []);
+
+  if (view === 'settings') {
+    return <SettingsPage onCloseSettings={window.electronAPI ? null : closeSettings} />;
+  }
+
+  return <OverlayApp onOpenSettings={openSettings} />;
+}
+
+function OverlayApp({ onOpenSettings }) {
+  const isDesktopClient = Boolean(window.electronAPI);
   const [activeTab, setActiveTab] = useState('Chat');
   const [inputText, setInputText] = useState('');
   const [opacity, setOpacity] = useState(80);
@@ -971,35 +1621,46 @@ function OverlayApp() {
   const [screenshots, setScreenshots] = useState([]);   // [{ b64, thumb }, ...]
   const [capturing, setCapturing] = useState(false);
   const inputRef = useRef(null);
+  const contentScrollRef = useRef(null);
 
   useEffect(() => {
-    window.electronAPI?.onStealthState?.(active => setStealth(active));
+    return window.electronAPI?.onStealthState?.(active => setStealth(active));
   }, []);
 
   const {
-    connected, transcript, messages, streaming, isStreaming,
+    connected, connectionError, transcript, messages, streaming, isStreaming,
     audioStatus, isPaused, profiles, activeProfile,
     triggerAction, sendChat, resetTranscript, toggleAudio, stopStreaming,
-    createNewProfile, switchActiveProfile, removeProfile,
+    createNewProfile, switchActiveProfile, removeProfile, reconnectBackend,
   } = useBackend();
 
+  const connectionTitle = connected
+    ? `Backend connected (${buildApiUrl('/health')})`
+    : connectionError || 'Backend disconnected';
+
   // ── Screenshot helpers ────────────────────────────────────────────────────
-  const captureScreen = useCallback(async () => {
+  const captureScreen = useCallback(async ({ replaceExisting = false } = {}) => {
     if (capturing) return;
     setCapturing(true);
     try {
       const result = await window.electronAPI?.captureScreen?.();
       if (result?.image_b64) {
+        if (replaceExisting) {
+          await apiFetch('/screenshot', { method: 'DELETE' }).catch(() => {});
+        }
         // Append to backend list immediately so it's ready for the next action.
-        await fetch(`${API_BASE}/screenshot`, {
+        await apiFetch('/screenshot', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ image_b64: result.image_b64 }),
         });
-        setScreenshots(prev => [...prev, {
-          b64: result.image_b64,
-          thumb: `data:image/png;base64,${result.image_b64}`,
-        }]);
+        setScreenshots(prev => {
+          const nextShot = {
+            b64: result.image_b64,
+            thumb: `data:image/png;base64,${result.image_b64}`,
+          };
+          return replaceExisting ? [nextShot] : [...prev, nextShot];
+        });
       }
     } catch {
       // ignore — screenshot is optional
@@ -1012,9 +1673,9 @@ function OverlayApp() {
   const removeScreenshot = useCallback(async (index) => {
     const next = screenshots.filter((_, i) => i !== index);
     setScreenshots(next);
-    await fetch(`${API_BASE}/screenshot`, { method: 'DELETE' }).catch(() => {});
+    await apiFetch('/screenshot', { method: 'DELETE' }).catch(() => {});
     for (const s of next) {
-      await fetch(`${API_BASE}/screenshot`, {
+      await apiFetch('/screenshot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ image_b64: s.b64 }),
@@ -1024,7 +1685,15 @@ function OverlayApp() {
 
   const clearAllScreenshots = useCallback(async () => {
     setScreenshots([]);
-    await fetch(`${API_BASE}/screenshot`, { method: 'DELETE' }).catch(() => {});
+    await apiFetch('/screenshot', { method: 'DELETE' }).catch(() => {});
+  }, []);
+
+  const toggleCollapsed = useCallback(() => {
+    setCollapsed(prev => {
+      const next = !prev;
+      window.electronAPI?.setCollapsed?.(next);
+      return next;
+    });
   }, []);
 
   const handleSend = () => {
@@ -1041,13 +1710,28 @@ function OverlayApp() {
     triggerAction(action, ...args);
   }, [screenshots, triggerAction]);
 
+  const handleAssist = useCallback(async () => {
+    if (isStreaming || capturing) return;
+    await captureScreen({ replaceExisting: true });
+    handleAction('assist');
+  }, [isStreaming, capturing, captureScreen, handleAction]);
+
+  const scrollOverlayContent = useCallback((direction) => {
+    const container = contentScrollRef.current;
+    if (!container) return;
+
+    const step = Math.max(160, Math.floor(container.clientHeight * 0.65));
+    const top = direction === 'up' ? -step : step;
+    container.scrollBy({ top, behavior: 'smooth' });
+  }, []);
+
   // ── Keyboard shortcuts ────────────────────────────────────────────────────
   // In-window: Ctrl+Enter = Assist, Escape = stop streaming
   useEffect(() => {
     const handler = (e) => {
       if (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !isStreaming) {
         e.preventDefault();
-        handleAction('assist');
+        handleAssist();
       }
       if (e.key === 'Escape' && isStreaming) {
         e.preventDefault();
@@ -1056,25 +1740,26 @@ function OverlayApp() {
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [isStreaming, handleAction, stopStreaming]);
+  }, [isStreaming, handleAssist, stopStreaming]);
 
-  // Global (Electron IPC) shortcuts — fire even when window is in background
+  // Global stealth shortcuts — registered only while stealth mode is active
   useEffect(() => {
     const cleanups = [
       window.electronAPI?.onShortcut?.('assist', () => {
-        if (!isStreaming) handleAction('assist');
-      }),
-      window.electronAPI?.onShortcut?.('screenshot-assist', async () => {
-        if (isStreaming) return;
-        if (!capturing) await captureScreen();
-        handleAction('assist');
+        if (!isStreaming) handleAssist();
       }),
       window.electronAPI?.onShortcut?.('capture', () => {
         if (!capturing) captureScreen();
       }),
+      window.electronAPI?.onShortcut?.('scroll-up', () => {
+        scrollOverlayContent('up');
+      }),
+      window.electronAPI?.onShortcut?.('scroll-down', () => {
+        scrollOverlayContent('down');
+      }),
     ].filter(Boolean);
     return () => cleanups.forEach(fn => fn());
-  }, [isStreaming, capturing, captureScreen, handleAction]);
+  }, [isStreaming, capturing, captureScreen, handleAssist, scrollOverlayContent]);
   // ─────────────────────────────────────────────────────────────────────────
 
   const handleKeyDown = (e) => {
@@ -1085,7 +1770,7 @@ function OverlayApp() {
   };
 
   const copyTranscript = () => {
-    const text = [transcript.finals, transcript.partial].filter(Boolean).join('\n');
+    const text = mergeLiveTranscript(transcript.finals, transcript.partial).join('\n').trim();
     navigator.clipboard.writeText(text).catch(() => {});
   };
 
@@ -1094,13 +1779,17 @@ function OverlayApp() {
   const bgOpacity = (opacity / 100).toFixed(2);
   const panelBg    = `rgba(14,14,16,${bgOpacity})`;
   const pillBg     = `rgba(14,14,16,${bgOpacity})`;
+  // On Windows, fully transparent pixels in a frameless Electron window can act
+  // like click-through space. A near-invisible fill keeps "empty" overlay areas
+  // from focusing the app behind the overlay while remaining visually hidden.
+  const hitboxBg   = 'rgba(14,14,16,0.01)';
 
   return (
     // -webkit-app-region:drag on the outer wrapper lets the user drag the window
     // by clicking anywhere that isn't a button/input (toolbar bg, transparent gap).
     <div
-      style={{ WebkitAppRegion: 'drag' }}
-      className="flex flex-col items-stretch w-full h-screen p-2 gap-1 bg-transparent font-sans select-none"
+      style={{ WebkitAppRegion: 'drag', background: hitboxBg }}
+      className="flex flex-col items-stretch w-full h-screen p-2 gap-1 font-sans select-none"
     >
 
       {/* ── TOP TOOLBAR ── */}
@@ -1112,22 +1801,38 @@ function OverlayApp() {
           {/* Connection indicator */}
           <div
             className={`w-2 h-2 rounded-full mr-2 shrink-0 ${connected ? 'bg-green-400' : 'bg-red-500'}`}
-            title={connected ? 'Backend connected' : 'Backend disconnected – start main.py'}
+            title={connectionTitle}
           />
 
-          {/* Eye / stealth button */}
           <button
             style={{ WebkitAppRegion: 'no-drag' }}
-            onClick={() => window.electronAPI?.toggleStealth?.()}
+            onClick={reconnectBackend}
             className={`p-1.5 rounded-full transition ${
-              stealth
-                ? 'text-blue-400 bg-blue-500/20 hover:bg-blue-500/30'
-                : 'text-gray-300 hover:text-white hover:bg-white/10'
+              connected
+                ? 'text-gray-400 hover:text-white hover:bg-white/10'
+                : 'text-yellow-300 hover:text-yellow-200 hover:bg-yellow-500/10'
             }`}
-            title={stealth ? 'Stealth ON — hidden from screen share' : 'Stealth OFF — click to hide from screen share'}
+            title={connected ? 'Reconnect live WebSocket' : 'Reconnect backend live updates'}
           >
-            <Eye size={18} />
+            <RotateCcw size={14} />
           </button>
+
+          {isDesktopClient && (
+            <button
+              style={{ WebkitAppRegion: 'no-drag' }}
+              onClick={() => window.electronAPI?.toggleStealth?.()}
+              className={`p-1.5 rounded-full transition ${
+                stealth
+                  ? 'text-blue-400 bg-blue-500/20 hover:bg-blue-500/30'
+                  : 'text-gray-300 hover:text-white hover:bg-white/10'
+              }`}
+              title={stealth
+                ? 'Stealth ON — screen-share safe. Hotkeys: Ctrl+Shift+H hide/show, Up/Down scroll, Ctrl+Shift+Enter assist, S capture'
+                : 'Stealth OFF — click to hide from screen share'}
+            >
+              <Eye size={18} />
+            </button>
+          )}
 
           {/* Audio controls */}
           <div style={{ WebkitAppRegion: 'no-drag' }} className="flex items-center bg-white/5 rounded-full mx-2 border border-white/10">
@@ -1151,38 +1856,37 @@ function OverlayApp() {
             </button>
           </div>
 
-          {/* Screenshot capture + thumbnails */}
-          <div style={{ WebkitAppRegion: 'no-drag' }} className="flex items-center gap-1 mr-1">
-            {/* Staged screenshot thumbnails — one per capture */}
-            {screenshots.map((s, i) => (
-              <div key={i} className="relative flex items-center">
-                <img
-                  src={s.thumb}
-                  alt={`screenshot ${i + 1}`}
-                  className="w-7 h-5 object-cover rounded border border-blue-400/60"
-                  title={`Screenshot ${i + 1} — will be sent with next action`}
-                />
-                <button
-                  onClick={() => removeScreenshot(i)}
-                  className="absolute -top-1 -right-1 bg-[#0e0e10] rounded-full text-gray-400 hover:text-red-400 transition"
-                  title="Discard this screenshot"
-                >
-                  <XCircle size={11} />
-                </button>
-              </div>
-            ))}
-            {/* Camera button — always visible so you can keep adding screenshots */}
-            <button
-              onClick={captureScreen}
-              disabled={capturing}
-              className={`p-1.5 hover:bg-white/10 rounded-full transition disabled:opacity-40 ${
-                screenshots.length ? 'text-blue-400 hover:text-blue-300' : 'text-gray-400 hover:text-white'
-              }`}
-              title={screenshots.length ? `${screenshots.length} screenshot(s) staged — click to add more` : 'Capture screen — sent with next action'}
-            >
-              {capturing ? <Loader2 size={14} className="animate-spin" /> : <Camera size={14} />}
-            </button>
-          </div>
+          {isDesktopClient && (
+            <div style={{ WebkitAppRegion: 'no-drag' }} className="flex items-center gap-1 mr-1">
+              {screenshots.map((s, i) => (
+                <div key={i} className="relative flex items-center">
+                  <img
+                    src={s.thumb}
+                    alt={`screenshot ${i + 1}`}
+                    className="w-7 h-5 object-cover rounded border border-blue-400/60"
+                    title={`Screenshot ${i + 1} — will be sent with next action`}
+                  />
+                  <button
+                    onClick={() => removeScreenshot(i)}
+                    className="absolute -top-1 -right-1 bg-[#0e0e10] rounded-full text-gray-400 hover:text-red-400 transition"
+                    title="Discard this screenshot"
+                  >
+                    <XCircle size={11} />
+                  </button>
+                </div>
+              ))}
+              <button
+                onClick={captureScreen}
+                disabled={capturing}
+                className={`p-1.5 hover:bg-white/10 rounded-full transition disabled:opacity-40 ${
+                  screenshots.length ? 'text-blue-400 hover:text-blue-300' : 'text-gray-400 hover:text-white'
+                }`}
+                title={screenshots.length ? `${screenshots.length} screenshot(s) staged — click to add more` : 'Capture screen — sent with next action'}
+              >
+                {capturing ? <Loader2 size={14} className="animate-spin" /> : <Camera size={14} />}
+              </button>
+            </div>
+          )}
 
           {/* Audio status dots */}
           <div className="flex items-center gap-1 mr-2">
@@ -1192,7 +1896,7 @@ function OverlayApp() {
 
           <button
             style={{ WebkitAppRegion: 'no-drag' }}
-            onClick={() => setCollapsed(p => !p)}
+            onClick={toggleCollapsed}
             className="p-1.5 text-gray-300 hover:text-white hover:bg-white/10 rounded-full transition"
             title={collapsed ? 'Expand' : 'Collapse'}
           >
@@ -1240,14 +1944,16 @@ function OverlayApp() {
         </div>
 
         {/* Close button */}
-        <button
-          style={{ WebkitAppRegion: 'no-drag', background: pillBg }}
-          onClick={() => window.electronAPI?.closeWindow()}
-          className="flex items-center justify-center w-9 h-9 backdrop-blur-md rounded-full shadow-lg border border-white/10 text-gray-300 hover:text-white hover:bg-red-600/90 transition shrink-0"
-          title="Close"
-        >
-          <X size={18} />
-        </button>
+        {window.electronAPI?.closeWindow && (
+          <button
+            style={{ WebkitAppRegion: 'no-drag', background: pillBg }}
+            onClick={() => window.electronAPI?.closeWindow()}
+            className="flex items-center justify-center w-9 h-9 backdrop-blur-md rounded-full shadow-lg border border-white/10 text-gray-300 hover:text-white hover:bg-red-600/90 transition shrink-0"
+            title="Close"
+          >
+            <X size={18} />
+          </button>
+        )}
       </div>
 
       {/* ── MAIN WINDOW ── */}
@@ -1298,11 +2004,11 @@ function OverlayApp() {
             {/* Connection status dot */}
             <div
               className={`w-2 h-2 rounded-full shrink-0 ${connected ? 'bg-green-400' : 'bg-red-500 animate-pulse'}`}
-              title={connected ? 'Backend connected' : 'Backend offline — start python main.py'}
+              title={connectionTitle}
             />
             {/* Settings gear — opens the dedicated profile/context window */}
             <button
-              onClick={() => window.electronAPI?.openSettings?.()}
+              onClick={onOpenSettings}
               className="text-gray-400 hover:text-white transition p-1 rounded"
               title="Open Settings (profile, context, AI behaviour)"
             >
@@ -1312,11 +2018,21 @@ function OverlayApp() {
         </div>
 
         {/* Content area */}
-        <div className="flex-1 min-h-0 px-4 py-3 overflow-y-auto">
+        <div ref={contentScrollRef} className="flex-1 min-h-0 px-4 py-3 overflow-y-auto">
           {activeTab === 'Transcript' ? (
-            <TranscriptView finals={transcript.finals} partial={transcript.partial} />
+            <TranscriptView
+              finals={transcript.finals}
+              partial={transcript.partial}
+              scrollContainerRef={contentScrollRef}
+            />
           ) : (
-            <ChatView messages={messages} streaming={streaming} isStreaming={isStreaming} onStop={stopStreaming} />
+            <ChatView
+              messages={messages}
+              streaming={streaming}
+              isStreaming={isStreaming}
+              onStop={stopStreaming}
+              scrollContainerRef={contentScrollRef}
+            />
           )}
         </div>
 
@@ -1327,10 +2043,10 @@ function OverlayApp() {
             {/* Action chips — row 1: primary actions */}
             <div className="flex items-center gap-0 text-xs font-medium text-gray-400 mb-1.5 px-1 flex-wrap gap-y-1.5">
               <button
-                onClick={() => handleAction('assist')}
+                onClick={handleAssist}
                 disabled={isStreaming}
                 className="flex items-center gap-1.5 hover:text-white transition disabled:opacity-40 mr-3 group"
-                title="Ctrl+Enter"
+                title="Ctrl+Enter — captures a screenshot automatically"
               >
                 <Sparkles size={13} className="text-blue-400 group-hover:text-blue-300" />
                 Assist

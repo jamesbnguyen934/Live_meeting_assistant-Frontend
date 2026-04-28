@@ -4,7 +4,7 @@ Electron + React frontend for the Live Meeting Assistant. It provides the floati
 
 ## What The Frontend Does
 
-The frontend is the desktop user interface for the backend service running on `127.0.0.1:8765`.
+The frontend is the React + Electron user interface for the backend service. It can run on the same machine or connect to a host PC over your local network.
 
 It is responsible for:
 
@@ -67,8 +67,8 @@ It also handles:
 
 The renderer opens:
 
-- a WebSocket connection to `ws://127.0.0.1:8765/ws`
-- REST calls to `http://127.0.0.1:8765`
+- a runtime-configured WebSocket connection to `/ws`
+- runtime-configured REST calls to the backend API base URL
 
 The `useBackend()` hook manages connection state, transcript state, streaming responses, profile lists, and backend actions.
 
@@ -159,25 +159,78 @@ Useful for UI work without Electron:
 npm run dev
 ```
 
-### Run packaged renderer build
+To expose the renderer on your LAN during development:
+
+```powershell
+npm run dev:lan
+```
+
+### Run production browser build on LAN
+
+```powershell
+npm run build
+npm run preview:lan
+```
+
+This serves the built frontend on `http://<host-pc-ip>:4173`.
+
+### Run packaged Electron shell
 
 ```powershell
 npm run build
 npm run electron
 ```
 
+### Build Windows `.exe` files
+
+```powershell
+cd D:\Project\Live_meeting_assistant\Frontend
+npm run dist:win
+```
+
+This generates the app icon automatically and writes Windows artifacts to `Frontend\release\`, including:
+
+- `Live Meeting Assistant-<version>-setup.exe` for a normal installer
+- `Live Meeting Assistant-<version>-portable.exe` for a single portable app file
+
 ## How To Use The Frontend
 
 ### 1. Start the backend first
 
-The frontend expects the backend to already be running on port `8765`.
+The frontend expects the backend API to already be running. Port `8765` is still the default, but the host and shared token are configurable per client.
 
-### 2. Start Electron
+### 2. Choose a client mode
+
+#### Browser client on the LAN
 
 ```powershell
 cd D:\Project\Live_meeting_assistant\Frontend
-npm run electron:dev
+npm run build
+npm run preview:lan
 ```
+
+Friends on the same network can then open:
+
+```text
+http://192.168.1.119:4173
+```
+
+Use the gear button, or open `/#settings`, to enter:
+
+- backend API base URL such as `http://192.168.1.119:8765`
+- the shared access token if the backend uses `FRONTEND_ACCESS_TOKEN`
+
+#### Electron client on another machine
+
+Set the backend host before launch, or use the Connection section in Settings after first launch:
+
+```powershell
+set LMA_API_BASE=http://192.168.1.119:8765
+set LMA_ACCESS_TOKEN=replace-with-your-shared-token
+npm run electron
+```
+
+If you want to hand testers a real Windows app instead of source files, build the `.exe` first with `npm run dist:win` and send them either the installer or the portable executable from `Frontend\release\`.
 
 ### 3. Confirm connection
 
@@ -195,6 +248,7 @@ When disconnected:
 
 Use the gear button in the overlay to edit:
 
+- connection settings for LAN clients
 - basic information
 - resume / background
 - real-time prompt
@@ -268,13 +322,27 @@ The frontend currently depends on:
 ### Electron opens but shows disconnected status
 
 - start the backend first
-- confirm the backend is listening on `127.0.0.1:8765`
+- confirm the backend is listening on the host/port configured for this client
 - check whether another process is blocking that port
 
 ### Renderer works in browser but desktop behavior is missing
 
 - use `npm run electron:dev` instead of `npm run dev`
 - browser-only mode does not provide Electron window controls
+
+### Friends on the LAN cannot connect
+
+- confirm the browser client is using `http://192.168.1.119:8765` as its backend API base URL
+- confirm the backend `.env` uses `FRONTEND_API_HOST=0.0.0.0`
+- add the LAN frontend origin to `FRONTEND_ALLOWED_ORIGINS`
+- if `FRONTEND_ACCESS_TOKEN` is set, make sure every client uses the same token
+- when VPN is on, re-check the active LAN IP and Windows Firewall rules before testing again
+
+### Windows shows a warning before opening the packaged app
+
+- this is normal for an unsigned Electron app built locally
+- if SmartScreen appears, use `More info` then `Run anyway`
+- for friend testing, the portable `.exe` is usually the easiest option
 
 ### No transcript or responses appear
 
